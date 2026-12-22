@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07080A">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="PitchLock — pure high-contrast chromatic tuner UI prototype.">
+  <title>PitchLock</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" data-state="idle" data-layout="linear">
+    <main id="tuner-stage" role="button" tabindex="0" aria-label="Tocca per avviare l'ascolto">
+      <div class="lock-field" aria-hidden="true"></div>
+      <div class="lock-rails" aria-hidden="true">
+        <span class="rail rail-top"></span>
+        <span class="rail rail-bottom"></span>
+      </div>
+
+      <section class="telemetry-bar" aria-hidden="true">
+        <div class="edge-marker edge-flat" id="edge-flat">
+          <svg viewBox="0 0 18 28" width="16" height="24" focusable="false">
+            <path d="M5 2V23.5C5 23.5 13 20.4 13 15.6C13 12.6 10.6 11.4 7.7 12.8L5 14.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <div class="telemetry-center">
+          <div id="cents-readout" class="cents-readout">
+            <span class="cents-placeholder" id="cents-placeholder">— —</span>
+            <span class="cents-value-group" id="cents-value-group">
+              <span class="cents-sign" id="cents-sign"></span>
+              <span class="cents-int" id="cents-int">0</span>
+              <span class="cents-dot" id="cents-dot">.</span>
+              <span class="cents-frac" id="cents-frac">0</span>
+              <span class="cents-unit">¢</span>
+            </span>
+          </div>
+          <div id="stability-bar" class="stability-bar">
+            <span class="stability-fill" id="stability-fill"></span>
+          </div>
+        </div>
+
+        <div class="edge-marker edge-sharp" id="edge-sharp">
+          <svg viewBox="0 0 20 28" width="17" height="24" focusable="false">
+            <path d="M7.2 3L6 25M14 2L12.8 24M2.5 11.2L17.5 8.8M2.2 19.2L17.2 16.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
+          </svg>
+        </div>
+      </section>
+
+      <section class="note-stage">
+        <div class="lock-brackets" id="lock-brackets" aria-hidden="true">
+          <span class="bracket bracket-tl"></span>
+          <span class="bracket bracket-tr"></span>
+          <span class="bracket bracket-bl"></span>
+          <span class="bracket bracket-br"></span>
+        </div>
+
+        <div class="note-core" id="note-core">
+          <h1 id="note-letter" class="note-letter">—</h1>
+          <span id="note-accidental" class="note-accidental" aria-hidden="true"></span>
+          <span id="note-octave" class="note-octave"></span>
+        </div>
+
+        <div id="idle-cue" class="idle-cue">TOCCA</div>
+      </section>
+
+      <section class="gauge-stage" aria-hidden="true">
+        <canvas id="gauge-canvas"></canvas>
+      </section>
+
+      <span id="sr-status" class="sr-only" aria-live="polite"></span>
+    </main>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
