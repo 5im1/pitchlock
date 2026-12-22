@@ -4,8 +4,8 @@
 
 ## Live Preview
 
-- **Pure instrument view** (zero chrome, tap anywhere to wake): https://accordatore-cromatico.pages.dev/
-- **Interactive demo (`?demo=1`)** (state controls, layout switcher, cents slider, string simulator): https://accordatore-cromatico.pages.dev/?demo=1
+- **Pure instrument view** (zero chrome, tap anywhere to wake): https://pitchlock.pages.dev/
+- **Interactive demo (`?demo=1`)** (state controls, layout switcher, cents slider, string simulator): https://pitchlock.pages.dev/?demo=1
 
 ## Highlights
 
