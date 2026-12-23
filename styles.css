@@ -543,6 +543,16 @@ body {
   animation: cuePulse 2.8s ease-in-out infinite;
 }
 
+#app[data-state="idle"] .idle-cue.is-error {
+  color: var(--amber);
+  opacity: 0.9;
+  animation: none;
+  text-align: center;
+  padding: 0 20px;
+  letter-spacing: 0.2em;
+  text-indent: 0.2em;
+}
+
 @keyframes cuePulse {
   0%, 100% {
     opacity: 0.36;

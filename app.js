@@ -17,6 +17,36 @@
 
   const GUITAR_SEQUENCE = ['E', 'A', 'D', 'G', 'B', 'E'];
 
+  const CHROMATIC_NOTES = [
+    { letter: 'C', accidental: '' },
+    { letter: 'C', accidental: 'sharp' },
+    { letter: 'D', accidental: '' },
+    { letter: 'E', accidental: 'flat' },
+    { letter: 'E', accidental: '' },
+    { letter: 'F', accidental: '' },
+    { letter: 'F', accidental: 'sharp' },
+    { letter: 'G', accidental: '' },
+    { letter: 'A', accidental: 'flat' },
+    { letter: 'A', accidental: '' },
+    { letter: 'B', accidental: 'flat' },
+    { letter: 'B', accidental: '' }
+  ];
+
+  // YIN & live microphone detection constants
+  const A4_HZ = 440;
+  const MIN_FREQ = 40;
+  const MAX_FREQ = 1350;
+  const RMS_ON = 0.012;
+  const RMS_OFF = 0.0065;
+  const YIN_THRESHOLD = 0.14;
+  const YIN_SECONDARY_THRESHOLD = 0.19;
+  const MIC_LOCK_ENTER_CENTS = 2.0;
+  const MIC_LOCK_EXIT_CENTS = 2.35;
+  const MIC_PROCESS_INTERVAL_MS = 30;
+  const MIC_SILENCE_TO_HOLD_SEC = 0.24;
+  const MIC_HOLD_TO_LISTEN_SEC = 3.2;
+  const MIC_EGG_HOLD_SEC = 0.35;
+
   const ACHIEVEMENT_ICON_SVG =
     '<svg viewBox="0 0 40 40" width="28" height="28" fill="none" aria-hidden="true">' +
     '<path d="M20 4.5C29 4.5 34.5 9.8 33.4 17.8C32.2 26.2 25.4 32.8 20 35.8C14.6 32.8 7.8 26.2 6.6 17.8C5.5 9.8 11 4.5 20 4.5Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>' +
@@ -58,6 +88,7 @@
   const centsSignEl = document.getElementById('cents-sign');
   const centsIntEl = document.getElementById('cents-int');
   const centsFracEl = document.getElementById('cents-frac');
+  const idleCueEl = document.getElementById('idle-cue');
   const srStatusEl = document.getElementById('sr-status');
   const canvas = document.getElementById('gauge-canvas');
   const ctx = canvas.getContext('2d', { alpha: true });
@@ -65,6 +96,7 @@
   // Application state
   const state = {
     mode: 'idle',
+    source: isDemo ? 'demo' : 'mic',
     layout: 'linear',
     note: { letter: 'A', accidental: '', octave: '2' },
     targetCents: -24.0,
@@ -109,6 +141,32 @@
     toastEl: null,
     toastHideTimer: null,
     toastRemoveTimer: null
+  };
+
+  // Real microphone engine state (pre-allocated DSP buffers)
+  const mic = {
+    active: false,
+    starting: false,
+    audioCtx: null,
+    stream: null,
+    sourceNode: null,
+    hpFilter: null,
+    lpFilter: null,
+    analyser: null,
+    timeBuf: null,
+    yinBuf: null,
+    lastProcessTs: 0,
+    freqRing: [],
+    jumpCount: 0,
+    activeMidi: null,
+    candidateMidi: null,
+    candidateCount: 0,
+    signalPresent: false,
+    silenceTime: 0,
+    holdTime: 0,
+    inTuneHoldSec: 0,
+    lockRecordedForMidi: false,
+    errorMsg: ''
   };
 
   // Optional demo dock references (populated strictly when ?demo=1)
@@ -415,7 +473,7 @@
     syncDemoButtons();
     updateDomReadout(true);
 
-    if (shouldRecordLock) {
+    if (shouldRecordLock && state.source === 'demo') {
       recordTunedNote(state.note);
     }
   }
@@ -440,6 +498,7 @@
   }
 
   function startSimulation() {
+    state.source = 'demo';
     stopSimulation();
     const preset = STRING_PRESETS[state.simIndex % STRING_PRESETS.length];
     state.simIndex = (state.simIndex + 1) % STRING_PRESETS.length;
@@ -546,7 +605,12 @@
   }
 
   function applyDemoState(targetState) {
+    state.source = 'demo';
     stopSimulation();
+    if (idleCueEl && idleCueEl.classList.contains('is-error')) {
+      idleCueEl.textContent = 'TOCCA';
+      idleCueEl.classList.remove('is-error');
+    }
     if (targetState === 'idle') {
       setMode('idle');
     } else if (targetState === 'listening') {
@@ -581,6 +645,7 @@
   }
 
   function handleSliderInput(rawVal) {
+    state.source = 'demo';
     stopSimulation();
     const val = clamp(parseFloat(rawVal) || 0, -50, 50);
     state.targetCents = val;
@@ -738,10 +803,475 @@
     });
   }
 
-  // Stage tap-to-unlock interaction
+  // =========================================================================
+  // REAL MICROPHONE ENGINE (Web Audio API + YIN Pitch Detection)
+  // =========================================================================
+  function frequencyToPitch(freq) {
+    const midiFloat = 69 + 12 * Math.log2(freq / A4_HZ);
+    const midi = Math.round(midiFloat);
+    const cents = clamp((midiFloat - midi) * 100, -50, 50);
+    const pc = ((midi % 12) + 12) % 12;
+    const noteInfo = CHROMATIC_NOTES[pc];
+    const octave = String(Math.floor(midi / 12) - 1);
+    return {
+      midi,
+      letter: noteInfo.letter,
+      accidental: noteInfo.accidental,
+      octave,
+      cents
+    };
+  }
+
+  function detectPitchYIN(buffer, sampleRate, yinBuf) {
+    const n = buffer.length;
+    if (n < 64 || !sampleRate) {
+      return { rms: 0, freq: null, clarity: 0 };
+    }
+
+    // DC-removed RMS energy gate (without mutating buffer)
+    let mean = 0;
+    for (let i = 0; i < n; i++) {
+      mean += buffer[i];
+    }
+    mean /= n;
+
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) {
+      const v = buffer[i] - mean;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / n);
+    if (rms < RMS_OFF) {
+      return { rms, freq: null, clarity: 0 };
+    }
+
+    const minTau = Math.max(2, Math.floor(sampleRate / MAX_FREQ));
+    const maxTau = Math.min(yinBuf.length - 1, Math.floor(sampleRate / MIN_FREQ));
+    const windowSize = Math.min(1280, n - maxTau - 1);
+    if (windowSize < 64 || maxTau <= minTau) {
+      return { rms, freq: null, clarity: 0 };
+    }
+
+    // Difference function & cumulative mean normalized difference (CMNDF)
+    yinBuf[0] = 1;
+    let runningSum = 0;
+    for (let tau = 1; tau <= maxTau; tau++) {
+      let diff = 0;
+      for (let i = 0; i < windowSize; i++) {
+        const delta = buffer[i] - buffer[i + tau];
+        diff += delta * delta;
+      }
+      runningSum += diff;
+      yinBuf[tau] = runningSum > 0 ? (diff * tau) / runningSum : 1;
+    }
+
+    // Absolute threshold dip search (first valley below YIN_THRESHOLD)
+    let bestTau = -1;
+    for (let tau = minTau; tau <= maxTau; tau++) {
+      if (yinBuf[tau] < YIN_THRESHOLD) {
+        while (tau + 1 <= maxTau && yinBuf[tau + 1] < yinBuf[tau]) {
+          tau++;
+        }
+        bestTau = tau;
+        break;
+      }
+    }
+
+    // Secondary relaxed dip for decaying acoustic tails
+    if (bestTau === -1) {
+      let minVal = YIN_SECONDARY_THRESHOLD;
+      for (let tau = minTau; tau <= maxTau; tau++) {
+        if (yinBuf[tau] < minVal) {
+          minVal = yinBuf[tau];
+          bestTau = tau;
+        }
+      }
+      if (bestTau === -1) {
+        return { rms, freq: null, clarity: 0 };
+      }
+    }
+
+    // Parabolic interpolation around bestTau for sub-sample cent accuracy
+    let shift = 0;
+    if (bestTau > 0 && bestTau < maxTau) {
+      const s0 = yinBuf[bestTau - 1];
+      const s1 = yinBuf[bestTau];
+      const s2 = yinBuf[bestTau + 1];
+      const denom = 2 * s1 - s2 - s0;
+      if (Math.abs(denom) > 1e-9) {
+        shift = clamp((s2 - s0) / (2 * denom), -0.5, 0.5);
+      }
+    }
+
+    const refinedTau = bestTau + shift;
+    const freq = sampleRate / refinedTau;
+    if (!Number.isFinite(freq) || freq < MIN_FREQ || freq > MAX_FREQ) {
+      return { rms, freq: null, clarity: 0 };
+    }
+
+    return {
+      rms,
+      freq,
+      clarity: clamp(1 - yinBuf[bestTau], 0, 1)
+    };
+  }
+
+  function computeMedian(arr) {
+    const sorted = arr.slice().sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+  }
+
+  function setIdleCueError(msg) {
+    mic.errorMsg = msg || '';
+    if (!idleCueEl) return;
+    if (msg) {
+      idleCueEl.textContent = msg;
+      idleCueEl.classList.add('is-error');
+      srStatusEl.textContent = msg;
+    } else {
+      idleCueEl.textContent = 'TOCCA';
+      idleCueEl.classList.remove('is-error');
+    }
+  }
+
+  function resetMicTracking() {
+    mic.freqRing.length = 0;
+    mic.jumpCount = 0;
+    mic.activeMidi = null;
+    mic.candidateMidi = null;
+    mic.candidateCount = 0;
+    mic.signalPresent = false;
+    mic.silenceTime = 0;
+    mic.holdTime = 0;
+    mic.inTuneHoldSec = 0;
+    mic.lockRecordedForMidi = false;
+  }
+
+  function stopMic() {
+    mic.active = false;
+    mic.starting = false;
+    resetMicTracking();
+
+    if (mic.sourceNode) {
+      try { mic.sourceNode.disconnect(); } catch (_) {}
+      mic.sourceNode = null;
+    }
+    if (mic.hpFilter) {
+      try { mic.hpFilter.disconnect(); } catch (_) {}
+      mic.hpFilter = null;
+    }
+    if (mic.lpFilter) {
+      try { mic.lpFilter.disconnect(); } catch (_) {}
+      mic.lpFilter = null;
+    }
+    if (mic.analyser) {
+      try { mic.analyser.disconnect(); } catch (_) {}
+      mic.analyser = null;
+    }
+    if (mic.stream) {
+      try {
+        for (const track of mic.stream.getTracks()) {
+          track.stop();
+        }
+      } catch (_) {}
+      mic.stream = null;
+    }
+    if (mic.audioCtx) {
+      try { mic.audioCtx.close(); } catch (_) {}
+      mic.audioCtx = null;
+    }
+  }
+
+  function mapMicErrorMessage(err) {
+    const name = err && err.name ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'MIC NEGATO · TOCCA PER RIPROVARE';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'NESSUN MICROFONO';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'MIC OCCUPATO · RIPROVA';
+    }
+    if (name === 'SecurityError') {
+      return 'RICHIEDE HTTPS';
+    }
+    return 'ERRORE MIC · TOCCA PER RIPROVARE';
+  }
+
+  async function requestMicStream() {
+    const media = navigator.mediaDevices;
+    try {
+      return await media.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1
+        }
+      });
+    } catch (err) {
+      if (err && (err.name === 'OverconstrainedError' || err.name === 'TypeError')) {
+        try {
+          return await media.getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false
+            }
+          });
+        } catch (err2) {
+          if (err2 && (err2.name === 'OverconstrainedError' || err2.name === 'TypeError')) {
+            return await media.getUserMedia({ audio: true });
+          }
+          throw err2;
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function startMic() {
+    if (mic.starting) return;
+    if (mic.active && mic.audioCtx) {
+      state.source = 'mic';
+      setIdleCueError('');
+      if (mic.audioCtx.state === 'suspended') {
+        try { await mic.audioCtx.resume(); } catch (_) {}
+      }
+      resetMicTracking();
+      setMode('listening');
+      return;
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+      setIdleCueError('RICHIEDE HTTPS');
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function' || !AudioCtx) {
+      setIdleCueError('MIC NON SUPPORTATO');
+      return;
+    }
+
+    mic.starting = true;
+    setIdleCueError('');
+
+    // Synchronous AudioContext unlock inside user gesture (critical for iOS Safari & Brave)
+    let ctxInstance = null;
+    try {
+      ctxInstance = new AudioCtx();
+      if (ctxInstance.state === 'suspended') {
+        ctxInstance.resume().catch(() => {});
+      }
+      mic.audioCtx = ctxInstance;
+    } catch (err) {
+      mic.starting = false;
+      setIdleCueError(mapMicErrorMessage(err));
+      return;
+    }
+
+    try {
+      const stream = await requestMicStream();
+      mic.stream = stream;
+
+      if (ctxInstance.state === 'suspended') {
+        await ctxInstance.resume().catch(() => {});
+      }
+
+      // Raw musical bandpass chain (35–1800 Hz), never connected to speakers
+      const sourceNode = ctxInstance.createMediaStreamSource(stream);
+      const hpFilter = ctxInstance.createBiquadFilter();
+      hpFilter.type = 'highpass';
+      hpFilter.frequency.value = 35;
+      hpFilter.Q.value = 0.707;
+
+      const lpFilter = ctxInstance.createBiquadFilter();
+      lpFilter.type = 'lowpass';
+      lpFilter.frequency.value = 1800;
+      lpFilter.Q.value = 0.707;
+
+      const analyser = ctxInstance.createAnalyser();
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0;
+
+      sourceNode.connect(hpFilter);
+      hpFilter.connect(lpFilter);
+      lpFilter.connect(analyser);
+
+      mic.sourceNode = sourceNode;
+      mic.hpFilter = hpFilter;
+      mic.lpFilter = lpFilter;
+      mic.analyser = analyser;
+
+      if (!mic.timeBuf || mic.timeBuf.length !== analyser.fftSize) {
+        mic.timeBuf = new Float32Array(analyser.fftSize);
+      }
+      if (!mic.yinBuf || mic.yinBuf.length !== analyser.fftSize >> 1) {
+        mic.yinBuf = new Float32Array(analyser.fftSize >> 1);
+      }
+
+      mic.active = true;
+      mic.starting = false;
+      mic.lastProcessTs = 0;
+      resetMicTracking();
+      state.source = 'mic';
+      setMode('listening');
+    } catch (err) {
+      stopMic();
+      setIdleCueError(mapMicErrorMessage(err));
+      if (state.mode !== 'idle') {
+        setMode('idle');
+      }
+    }
+  }
+
+  function stepMic(nowTs) {
+    if (state.source !== 'mic' || !mic.active || !mic.analyser || !mic.audioCtx || state.mode === 'idle') {
+      return;
+    }
+    if (mic.audioCtx.state !== 'running') {
+      return;
+    }
+
+    const elapsedMs = mic.lastProcessTs ? nowTs - mic.lastProcessTs : MIC_PROCESS_INTERVAL_MS;
+    if (elapsedMs < MIC_PROCESS_INTERVAL_MS) {
+      return;
+    }
+    mic.lastProcessTs = nowTs;
+    const stepDt = clamp(elapsedMs / 1000, 0.01, 0.15);
+
+    mic.analyser.getFloatTimeDomainData(mic.timeBuf);
+    const det = detectPitchYIN(mic.timeBuf, mic.audioCtx.sampleRate, mic.yinBuf);
+    const gate = mic.signalPresent ? RMS_OFF : RMS_ON;
+
+    if (det.rms >= gate && det.freq !== null) {
+      mic.signalPresent = true;
+      mic.silenceTime = 0;
+      mic.holdTime = 0;
+
+      // Reset median buffer cleanly when a genuine string change (>1.5 semitones) persists
+      if (mic.freqRing.length > 0) {
+        const prevMedian = computeMedian(mic.freqRing);
+        const semitoneJump = Math.abs(12 * Math.log2(det.freq / prevMedian));
+        if (semitoneJump > 1.5) {
+          mic.jumpCount += 1;
+          if (mic.jumpCount >= 2) {
+            mic.freqRing.length = 0;
+            mic.jumpCount = 0;
+          } else {
+            return;
+          }
+        } else {
+          mic.jumpCount = 0;
+        }
+      }
+
+      mic.freqRing.push(det.freq);
+      if (mic.freqRing.length > 5) {
+        mic.freqRing.shift();
+      }
+
+      const medianFreq = computeMedian(mic.freqRing);
+      const pitch = frequencyToPitch(medianFreq);
+
+      // Note switch hysteresis: immediate from listening/hold, 2 frames for live switches
+      if (mic.activeMidi === null || state.mode === 'listening' || state.mode === 'hold') {
+        mic.activeMidi = pitch.midi;
+        mic.candidateMidi = null;
+        mic.candidateCount = 0;
+        mic.inTuneHoldSec = 0;
+        mic.lockRecordedForMidi = false;
+        state.note = { letter: pitch.letter, accidental: pitch.accidental, octave: pitch.octave };
+      } else if (pitch.midi !== mic.activeMidi) {
+        if (pitch.midi === mic.candidateMidi) {
+          mic.candidateCount += 1;
+          if (mic.candidateCount >= 2) {
+            mic.activeMidi = pitch.midi;
+            mic.candidateMidi = null;
+            mic.candidateCount = 0;
+            mic.inTuneHoldSec = 0;
+            mic.lockRecordedForMidi = false;
+            state.note = { letter: pitch.letter, accidental: pitch.accidental, octave: pitch.octave };
+          }
+        } else {
+          mic.candidateMidi = pitch.midi;
+          mic.candidateCount = 1;
+        }
+      } else {
+        mic.candidateMidi = null;
+        mic.candidateCount = 0;
+      }
+
+      state.hasActiveNote = true;
+      state.targetCents = pitch.cents;
+
+      // Hysteresis lock threshold (enter ±2.0¢, leave > ±2.35¢)
+      const absCents = Math.abs(pitch.cents);
+      const wantsLock = state.mode === 'in-tune'
+        ? absCents <= MIC_LOCK_EXIT_CENTS
+        : absCents <= MIC_LOCK_ENTER_CENTS;
+
+      if (wantsLock) {
+        if (state.mode !== 'in-tune') {
+          setMode('in-tune');
+          mic.inTuneHoldSec = 0;
+        }
+        mic.inTuneHoldSec += stepDt;
+        if (!mic.lockRecordedForMidi && mic.inTuneHoldSec >= MIC_EGG_HOLD_SEC) {
+          mic.lockRecordedForMidi = true;
+          recordTunedNote(state.note);
+        }
+      } else {
+        mic.inTuneHoldSec = 0;
+        if (state.mode !== 'tuning') {
+          setMode('tuning');
+        }
+      }
+
+      updateDomReadout();
+    } else {
+      mic.silenceTime += stepDt;
+      if (mic.silenceTime >= MIC_SILENCE_TO_HOLD_SEC) {
+        mic.signalPresent = false;
+        mic.freqRing.length = 0;
+        mic.jumpCount = 0;
+        mic.candidateMidi = null;
+        mic.candidateCount = 0;
+        mic.inTuneHoldSec = 0;
+        mic.lockRecordedForMidi = false;
+
+        if (state.mode === 'tuning' || state.mode === 'in-tune') {
+          mic.holdTime = 0;
+          setMode('hold');
+        } else if (state.mode === 'hold') {
+          mic.holdTime += stepDt;
+          if (mic.holdTime >= MIC_HOLD_TO_LISTEN_SEC) {
+            mic.holdTime = 0;
+            mic.activeMidi = null;
+            setMode('listening');
+          }
+        }
+      }
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!mic.active || !mic.audioCtx) return;
+    if (document.hidden) {
+      if (mic.audioCtx.state === 'running') {
+        mic.audioCtx.suspend().catch(() => {});
+      }
+    } else if (state.source === 'mic' && state.mode !== 'idle' && mic.audioCtx.state === 'suspended') {
+      mic.audioCtx.resume().catch(() => {});
+    }
+  });
+
+  // Stage tap-to-unlock interaction (synchronously wakes AudioContext & requests mic)
   function handleStageActivate() {
     if (state.mode === 'idle') {
-      setMode('listening');
+      startMic();
     }
   }
 
@@ -1333,6 +1863,7 @@
     const dt = clamp((ts - lastTs) / 1000, 0.001, 0.05);
     lastTs = ts;
 
+    stepMic(ts);
     stepSimulation(dt);
     stepPhysics(dt);
     renderFrame();
