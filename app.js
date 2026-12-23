@@ -135,6 +135,13 @@
     simEnteredLock: false,
     simEnteredHold: false,
 
+    // Material grain & acoustic power channels
+    grain: 0.24,
+    energy: 0,
+    energyTarget: 0,
+    energyPeak: 0,
+    manualPower: false,
+
     // Easter egg tracking (classic E A D G B E sequence)
     eggIndex: 0,
     eggLastNoteKey: '',
@@ -176,7 +183,11 @@
     layoutBtns: new Map(),
     slider: null,
     sliderReadout: null,
-    simBtn: null
+    simBtn: null,
+    grainSlider: null,
+    grainVal: null,
+    powerSlider: null,
+    powerVal: null
   };
 
   // Canvas metrics
@@ -532,6 +543,17 @@
     }
   }
 
+  function syncPowerReadout(energy01) {
+    if (!isDemo) return;
+    const pct = Math.round(clamp(energy01, 0, 1) * 100);
+    if (demoUI.powerSlider) {
+      demoUI.powerSlider.value = String(pct);
+    }
+    if (demoUI.powerVal) {
+      demoUI.powerVal.textContent = `${pct}%`;
+    }
+  }
+
   function stepSimulation(dt) {
     if (!state.simActive) return;
     state.simElapsed += dt;
@@ -544,6 +566,7 @@
     }
 
     let c = p.startCents;
+    let simEnergy = 0;
 
     if (t < 1.25) {
       // Phase 1: Pluck attack (flat), sharp initial pitch drop settling into natural vibrato
@@ -551,6 +574,8 @@
       const attackDip = Math.sin(u * Math.PI) * -4.2 * Math.exp(-u * 1.4);
       const decayVib = Math.sin(t * 11.2) * 1.35 * Math.exp(-u * 1.7);
       c = p.startCents + attackDip + decayVib;
+      const envIn = clamp(t / 0.08, 0, 1);
+      simEnergy = envIn * lerp(0.95, 0.56, easeOutCubic(u));
       if (state.mode !== 'tuning') {
         setMode('tuning');
       }
@@ -567,6 +592,7 @@
         const k = easeOutCubic((u - 0.64) / 0.36);
         c = lerp(-9.4, -2.06, k);
       }
+      simEnergy = lerp(0.56, 0.36, u) + Math.sin(t * 7.0) * 0.04;
       if (state.mode !== 'tuning') {
         setMode('tuning');
       }
@@ -577,13 +603,16 @@
       const settle = lerp(-1.88, p.endCents, k);
       const shimmer = Math.sin((t - 3.55) * 5.2) * 0.22 * (1 - u * 0.65);
       c = clamp(settle + shimmer, -1.9, 1.9);
+      simEnergy = lerp(0.50, 0.28, u);
       if (!state.simEnteredLock) {
         state.simEnteredLock = true;
         setMode('in-tune', { forcePulse: true });
       }
     } else if (t < state.simDuration) {
       // Phase 4: Volume drops, graceful attenuation into hold preserving final reading
+      const u = (t - 5.25) / (state.simDuration - 5.25);
       c = p.endCents;
+      simEnergy = lerp(0.24, 0, easeOutCubic(u));
       if (!state.simEnteredHold) {
         state.simEnteredHold = true;
         setMode('hold');
@@ -591,6 +620,8 @@
     } else {
       c = p.endCents;
       state.targetCents = c;
+      state.energyTarget = 0;
+      syncPowerReadout(0);
       if (demoUI.slider) demoUI.slider.value = c.toFixed(1);
       updateDomReadout();
       stopSimulation();
@@ -598,6 +629,8 @@
     }
 
     state.targetCents = clamp(c, -50, 50);
+    state.energyTarget = clamp(simEnergy, 0, 1);
+    syncPowerReadout(state.energyTarget);
     if (demoUI.slider) {
       demoUI.slider.value = state.targetCents.toFixed(1);
     }
@@ -612,8 +645,14 @@
       idleCueEl.classList.remove('is-error');
     }
     if (targetState === 'idle') {
+      state.manualPower = false;
+      state.energyTarget = 0;
+      syncPowerReadout(0);
       setMode('idle');
     } else if (targetState === 'listening') {
+      state.manualPower = false;
+      state.energyTarget = 0;
+      syncPowerReadout(0);
       setMode('listening');
     } else if (targetState === 'tuning') {
       if (!state.hasActiveNote) {
@@ -623,6 +662,10 @@
         state.targetCents = -24.0;
         if (demoUI.slider) demoUI.slider.value = '-24.0';
       }
+      if (!state.manualPower) {
+        state.energyTarget = 0.42;
+        syncPowerReadout(0.42);
+      }
       setMode('tuning');
     } else if (targetState === 'in-tune') {
       if (!state.hasActiveNote) {
@@ -630,6 +673,10 @@
       }
       state.targetCents = 0.0;
       if (demoUI.slider) demoUI.slider.value = '0.0';
+      if (!state.manualPower) {
+        state.energyTarget = 0.48;
+        syncPowerReadout(0.48);
+      }
       setMode('in-tune', { forcePulse: true });
     } else if (targetState === 'hold') {
       if (state.mode === 'idle' || state.mode === 'listening') {
@@ -640,6 +687,9 @@
         state.lockStability = 0.92;
         if (demoUI.slider) demoUI.slider.value = '0.2';
       }
+      state.manualPower = false;
+      state.energyTarget = 0.04;
+      syncPowerReadout(0.04);
       setMode('hold');
     }
   }
@@ -780,13 +830,72 @@
     });
 
     row2.append(sliderWrap, readout, simBtn);
-    dock.append(row1, row2);
+
+    // Row 3: Material grain & acoustic power controls for visual tuning
+    const row3 = document.createElement('div');
+    row3.className = 'demo-row demo-tune-row';
+
+    const grainField = document.createElement('label');
+    grainField.className = 'demo-mini-field';
+    const grainLbl = document.createElement('span');
+    grainLbl.className = 'demo-mini-label';
+    grainLbl.textContent = 'Grana';
+    const grainSlider = document.createElement('input');
+    grainSlider.type = 'range';
+    grainSlider.className = 'demo-slider demo-mini-slider';
+    grainSlider.min = '0';
+    grainSlider.max = '100';
+    grainSlider.step = '1';
+    grainSlider.value = String(Math.round(state.grain * 100));
+    grainSlider.setAttribute('aria-label', 'Intensità grana di sfondo');
+    const grainVal = document.createElement('span');
+    grainVal.className = 'demo-mini-val';
+    grainVal.textContent = `${Math.round(state.grain * 100)}%`;
+    grainSlider.addEventListener('input', (e) => {
+      const pct = clamp(parseInt(e.target.value, 10) || 0, 0, 100);
+      state.grain = pct / 100;
+      grainVal.textContent = `${pct}%`;
+    });
+    grainField.append(grainLbl, grainSlider, grainVal);
+
+    const powerField = document.createElement('label');
+    powerField.className = 'demo-mini-field';
+    const powerLbl = document.createElement('span');
+    powerLbl.className = 'demo-mini-label';
+    powerLbl.textContent = 'Potenza';
+    const powerSlider = document.createElement('input');
+    powerSlider.type = 'range';
+    powerSlider.className = 'demo-slider demo-mini-slider';
+    powerSlider.min = '0';
+    powerSlider.max = '100';
+    powerSlider.step = '1';
+    powerSlider.value = '0';
+    powerSlider.setAttribute('aria-label', 'Potenza del suono simulata');
+    const powerVal = document.createElement('span');
+    powerVal.className = 'demo-mini-val';
+    powerVal.textContent = '0%';
+    powerSlider.addEventListener('input', (e) => {
+      state.source = 'demo';
+      state.manualPower = true;
+      const pct = clamp(parseInt(e.target.value, 10) || 0, 0, 100);
+      state.energyTarget = pct / 100;
+      powerVal.textContent = `${pct}%`;
+    });
+    powerField.append(powerLbl, powerSlider, powerVal);
+
+    row3.append(grainField, powerField);
+
+    dock.append(row1, row2, row3);
     appEl.appendChild(dock);
 
     demoUI.dock = dock;
     demoUI.slider = slider;
     demoUI.sliderReadout = readout;
     demoUI.simBtn = simBtn;
+    demoUI.grainSlider = grainSlider;
+    demoUI.grainVal = grainVal;
+    demoUI.powerSlider = powerSlider;
+    demoUI.powerVal = powerVal;
 
     syncDemoButtons();
 
@@ -1144,6 +1253,10 @@
 
     mic.analyser.getFloatTimeDomainData(mic.timeBuf);
     const det = detectPitchYIN(mic.timeBuf, mic.audioCtx.sampleRate, mic.yinBuf);
+    const rawPower = det.rms > RMS_OFF
+      ? clamp(Math.log10(det.rms / RMS_OFF) / Math.log10(0.26 / RMS_OFF), 0, 1)
+      : 0;
+    state.energyTarget = rawPower;
     const gate = mic.signalPresent ? RMS_OFF : RMS_ON;
 
     if (det.rms >= gate && det.freq !== null) {
@@ -1384,6 +1497,19 @@
       state.lockStability = lerp(state.lockStability, 0, 1 - Math.exp(-9.0 * dt));
     }
 
+    // 8. Acoustic power smoothing & peak transient for HUD distortion
+    const eTarget = state.mode === 'idle' ? 0 : clamp(state.energyTarget, 0, 1);
+    const eRate = eTarget > state.energy ? 22 : 6.5;
+    state.energy = lerp(state.energy, eTarget, 1 - Math.exp(-eRate * dt));
+    if (state.energy < 0.002 && eTarget === 0) state.energy = 0;
+
+    if (state.energy > state.energyPeak) {
+      state.energyPeak = state.energy;
+    } else {
+      state.energyPeak = lerp(state.energyPeak, state.energy * 0.65, 1 - Math.exp(-9.5 * dt));
+    }
+    if (state.energyPeak < 0.002 && state.energy === 0) state.energyPeak = 0;
+
     // Push smooth CSS channels to root container
     const rootStyle = appEl.style;
     const absCents = Math.abs(state.targetCents);
@@ -1403,6 +1529,9 @@
     rootStyle.setProperty('--in-tune-mem', state.inTuneMemory.toFixed(4));
     rootStyle.setProperty('--stability', state.lockStability.toFixed(4));
     rootStyle.setProperty('--note-pop', state.notePop.toFixed(4));
+    rootStyle.setProperty('--grain', state.grain.toFixed(3));
+    rootStyle.setProperty('--energy', state.energy.toFixed(4));
+    rootStyle.setProperty('--energy-peak', state.energyPeak.toFixed(4));
     rootStyle.setProperty('--dir-flat', flatStrength.toFixed(3));
     rootStyle.setProperty('--dir-sharp', sharpStrength.toFixed(3));
     rootStyle.setProperty(
@@ -1442,13 +1571,30 @@
     const accent = getAccentRgb(absTarget, locked, isHold, holdInTune);
     const dimFactor = isHold ? lerp(1, 0.48, state.holdAmount) : 1;
 
-    // 1. Subtle calibrated baseline horizon
-    const baseAlpha = (0.18 + state.wakeAmount * 0.24) * dimFactor;
-    ctx.strokeStyle = `rgba(50, 60, 76, ${baseAlpha.toFixed(4)})`;
-    ctx.lineWidth = 1;
+    // 1. Subtle calibrated baseline horizon (vibrates like a taut wire with acoustic energy)
+    const energy = state.energy;
+    const baseAlpha = (0.18 + state.wakeAmount * 0.24 + energy * 0.22) * dimFactor;
+    ctx.strokeStyle = energy > 0.04
+      ? rgba(mixRgb([50, 60, 76], accent, clamp(energy * 0.55, 0, 0.55)), baseAlpha)
+      : `rgba(50, 60, 76, ${baseAlpha.toFixed(4)})`;
+    ctx.lineWidth = 1 + energy * 0.9;
     ctx.beginPath();
-    ctx.moveTo(cx - halfTrack, cy);
-    ctx.lineTo(cx + halfTrack, cy);
+    if (energy > 0.015) {
+      const segs = 64;
+      const amp = energy * 8.5;
+      const phase = state.breathPhase * (18 + energy * 14);
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs;
+        const x = cx - halfTrack + u * halfTrack * 2;
+        const env = Math.sin(u * Math.PI);
+        const y = cy + Math.sin(u * Math.PI * 5 + phase) * amp * env * env;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+    } else {
+      ctx.moveTo(cx - halfTrack, cy);
+      ctx.lineTo(cx + halfTrack, cy);
+    }
     ctx.stroke();
 
     // 2. Wake ripple on idle -> listening transition
@@ -1616,13 +1762,13 @@
       ctx.fillStyle = rgba(RGB_MUTED, 0.56 * state.wakeAmount * dimFactor);
       ctx.textBaseline = 'top';
       ctx.textAlign = 'left';
-      ctx.fillText('−50', cx - halfTrack, cy + 26);
+      ctx.fillText('−50', cx - halfTrack, cy + 30);
       ctx.textAlign = 'center';
       ctx.fillStyle = rgba(mixRgb(RGB_MUTED, RGB_EMERALD, state.lockAmount), 0.72 * state.wakeAmount * dimFactor);
-      ctx.fillText('0', cx, cy + 26);
+      ctx.fillText('0', cx, cy + 30);
       ctx.textAlign = 'right';
       ctx.fillStyle = rgba(RGB_MUTED, 0.56 * state.wakeAmount * dimFactor);
-      ctx.fillText('+50', cx + halfTrack, cy + 26);
+      ctx.fillText('+50', cx + halfTrack, cy + 30);
     }
   }
 
@@ -1668,12 +1814,30 @@
     const startAngle = TOP - MAX_ARC;
     const endAngle = TOP + MAX_ARC;
 
-    // 1. Subtle inner optical aperture ring
-    const innerR = radius * 0.78;
-    ctx.strokeStyle = rgba([35, 42, 53], (0.28 + state.wakeAmount * 0.25) * dimFactor);
-    ctx.lineWidth = 1;
+    // 1. Subtle inner optical aperture ring (undulates softly with acoustic energy)
+    const energy = state.energy;
+    const innerR = radius * (0.78 + energy * 0.032);
+    ctx.strokeStyle = energy > 0.04
+      ? rgba(mixRgb([35, 42, 53], accent, clamp(energy * 0.6, 0, 0.6)), (0.28 + state.wakeAmount * 0.25 + energy * 0.28) * dimFactor)
+      : rgba([35, 42, 53], (0.28 + state.wakeAmount * 0.25) * dimFactor);
+    ctx.lineWidth = 1 + energy * 1.1;
     ctx.beginPath();
-    ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+    if (energy > 0.015) {
+      const segs = 72;
+      const amp = energy * 4.5;
+      const phase = state.breathPhase * (14 + energy * 10);
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        const r = innerR + Math.sin(a * 6 + phase) * amp + Math.cos(a * 3 - phase * 0.7) * amp * 0.45;
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    } else {
+      ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+    }
     ctx.stroke();
 
     // 2. Wake pulse ring expanding outward on idle -> listening tap
